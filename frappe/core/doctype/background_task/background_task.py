@@ -11,6 +11,8 @@ PUBLISH_THROTTLE_SECONDS = 0.2
 
 
 class BackgroundTask(Document):
+	_DOCTYPE_NAME = "Background Task"
+
 	# begin: auto-generated types
 	# This code is auto-generated. Do not modify anything in this block.
 
@@ -168,7 +170,7 @@ def stop_task(task_id: str):
 	if not task_name:
 		raise frappe.DoesNotExistError(frappe._("Background Task {0} not found").format(task_id))
 
-	task = frappe.get_doc("Background Task", task_name)
+	task = BackgroundTask.docs.get(task_name)
 
 	is_owner = task.user == frappe.session.user
 	is_system_manager = "System Manager" in frappe.get_roles(frappe.session.user)
@@ -212,7 +214,7 @@ def retry_task(task_id: str):
 	if not task_name:
 		raise frappe.DoesNotExistError(frappe._("Background Task {0} not found").format(task_id))
 
-	task = frappe.get_doc("Background Task", task_name)
+	task = BackgroundTask.docs.get(task_name)
 
 	is_owner = task.user == frappe.session.user
 	is_system_manager = "System Manager" in frappe.get_roles(frappe.session.user)

@@ -14,6 +14,7 @@ from frappe.desk.doctype.notification_settings.notification_settings import (
 	is_email_notifications_enabled_for_type,
 )
 from frappe.desk.reportview import get_filters_cond
+from frappe.doctypes import Communication
 from frappe.model.document import Document
 from frappe.model.utils.user_settings import get_user_settings, sync_user_settings, update_user_settings
 from frappe.utils import (
@@ -40,11 +41,6 @@ communication_mapping = {
 	"Sent/Received Email": "Email",
 	"Other": "Other",
 }
-
-from typing import TYPE_CHECKING, TypeAlias
-
-if TYPE_CHECKING:
-	from frappe.core.doctype.communication.communication import Communication
 
 
 class Event(Document):
@@ -139,8 +135,7 @@ class Event(Document):
 			return
 
 		for participant in self.event_participants:
-			if communications := frappe.get_docs(
-				"Communication",
+			if communications := Communication.docs.filter(
 				filters=[
 					["Communication", "reference_doctype", "=", self.doctype],
 					["Communication", "reference_name", "=", self.name],
@@ -157,7 +152,7 @@ class Event(Document):
 					self.create_communication(participant)
 
 	def create_communication(self, participant: "EventParticipants"):
-		communication = frappe.new_doc("Communication")
+		communication = Communication.docs.new()
 		self.update_communication(participant, communication)
 		self.communication = communication.name
 
@@ -237,7 +232,7 @@ class Event(Document):
 
 @frappe.whitelist()
 def update_attending_status(event_name: str, attendee: str, status: str):
-	event_doc = frappe.get_doc("Event", event_name)
+	event_doc = Event.docs.get(event_name)
 	caller = frappe.session.user
 
 	if attendee != caller:
