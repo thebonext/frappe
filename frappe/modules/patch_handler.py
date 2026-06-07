@@ -17,18 +17,25 @@ patches by using INI like file format:
 	app.module.patch1
 	app.module.patch2
 
-
 	[post_model_sync]
 	app.module.patch3
+
+	[post_fixture_sync]
+	app.module.patch4
 	```
 
 	When different sections are specified patches are executed in this order:
 		1. Run pre_model_sync patches
 		2. Reload/resync all doctype schema
 		3. Run post_model_sync patches
+		4. Sync fixtures and customizations
+		5. Run post_fixture_sync patches
 
 	Hence any patch that just needs to modify data but doesn't depend on
 	old schema should be added to post_model_sync section of file.
+
+	If the patch depends on fields added via fixtures or customizations,
+	it should be added to the post_fixture_sync section.
 
 3. simple python commands can be added by starting line with `execute:`
 `execute:` example: `execute:print("hello world")`
@@ -49,6 +56,7 @@ class PatchError(Exception):
 class PatchType(Enum):
 	pre_model_sync = "pre_model_sync"
 	post_model_sync = "post_model_sync"
+	post_fixture_sync = "post_fixture_sync"
 
 
 def run_all(skip_failing: bool = False, patch_type: PatchType | None = None) -> None:
@@ -132,8 +140,12 @@ def parse_as_configfile(patches_file: str, patch_type: PatchType | None = None) 
 
 	if patch_type.value in parser.sections():
 		return [patch for patch in parser[patch_type.value]]
-	else:
-		frappe.throw(frappe._("Patch type {} not found in patches.txt").format(patch_type))
+
+	if patch_type == PatchType.post_fixture_sync:
+		# post_fixture_sync is optional; apps may not have it yet
+		return []
+
+	frappe.throw(frappe._("Patch type {} not found in patches.txt").format(patch_type))
 
 
 def reload_doc(args):

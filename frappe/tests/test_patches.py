@@ -10,6 +10,8 @@ EMTPY_SECTION = """
 [pre_model_sync]
 
 [post_model_sync]
+
+[post_fixture_sync]
 """
 FILLED_SECTIONS = """
 [pre_model_sync]
@@ -18,6 +20,9 @@ app.module.patch2
 
 [post_model_sync]
 app.module.patch3
+
+[post_fixture_sync]
+app.module.patch4
 
 """
 OLD_STYLE_PATCH_TXT = """
@@ -84,25 +89,28 @@ class TestPatchReader(IntegrationTestCase):
 			patch_handler.get_patches_from_app("frappe"),
 			patch_handler.get_patches_from_app("frappe", patch_handler.PatchType.pre_model_sync),
 			patch_handler.get_patches_from_app("frappe", patch_handler.PatchType.post_model_sync),
+			patch_handler.get_patches_from_app("frappe", patch_handler.PatchType.post_fixture_sync),
 		)
 
 	@patch("builtins.open", new_callable=mock_open, read_data=EMTPY_FILE)
 	def test_empty_file(self, _file):
-		all, pre, post = self.get_patches()
+		all, pre, post, post_fixture = self.get_patches()
 		self.assertEqual(all, [])
 		self.assertEqual(pre, [])
 		self.assertEqual(post, [])
+		self.assertEqual(post_fixture, [])
 
 	@patch("builtins.open", new_callable=mock_open, read_data=EMTPY_SECTION)
 	def test_empty_sections(self, _file):
-		all, pre, post = self.get_patches()
+		all, pre, post, post_fixture = self.get_patches()
 		self.assertEqual(all, [])
 		self.assertEqual(pre, [])
 		self.assertEqual(post, [])
+		self.assertEqual(post_fixture, [])
 
 	@patch("builtins.open", new_callable=mock_open, read_data=FILLED_SECTIONS)
 	def test_new_style(self, _file):
-		all, pre, post = self.get_patches()
+		all, pre, post, post_fixture = self.get_patches()
 		self.assertEqual(all, ["app.module.patch1", "app.module.patch2", "app.module.patch3"])
 		self.assertEqual(pre, ["app.module.patch1", "app.module.patch2"])
 		self.assertEqual(
@@ -111,17 +119,24 @@ class TestPatchReader(IntegrationTestCase):
 				"app.module.patch3",
 			],
 		)
+		self.assertEqual(
+			post_fixture,
+			[
+				"app.module.patch4",
+			],
+		)
 
 	@patch("builtins.open", new_callable=mock_open, read_data=OLD_STYLE_PATCH_TXT)
 	def test_old_style(self, _file):
-		all, pre, post = self.get_patches()
+		all, pre, post, post_fixture = self.get_patches()
 		self.assertEqual(all, ["app.module.patch1", "app.module.patch2", "app.module.patch3"])
 		self.assertEqual(pre, ["app.module.patch1", "app.module.patch2", "app.module.patch3"])
 		self.assertEqual(post, [])
+		self.assertEqual(post_fixture, [])
 
 	@patch("builtins.open", new_callable=mock_open, read_data=EDGE_CASES)
 	def test_new_style_edge_cases(self, _file):
-		_all, pre, _post = self.get_patches()
+		_all, pre, _post, _post_fixture = self.get_patches()
 		self.assertEqual(
 			pre,
 			[
@@ -134,7 +149,7 @@ class TestPatchReader(IntegrationTestCase):
 
 	@patch("builtins.open", new_callable=mock_open, read_data=COMMENTED_OUT)
 	def test_ignore_comments(self, _file):
-		_all, pre, _post = self.get_patches()
+		_all, pre, _post, _post_fixture = self.get_patches()
 		self.assertEqual(pre, ["app.module.patch1", "app.module.patch3"])
 
 	def test_verify_patch_txt(self):
@@ -148,7 +163,11 @@ def check_patch_files(app):
 
 	patch_dir = Path(frappe.get_app_path(app)) / "patches"
 
-	app_patches = [p.split(maxsplit=1)[0] for p in patch_handler.get_patches_from_app(app)]
+	app_patches = [
+		p.split(maxsplit=1)[0]
+		for pt in patch_handler.PatchType
+		for p in patch_handler.get_patches_from_app(app, pt)
+	]
 
 	missing_patches = []
 
