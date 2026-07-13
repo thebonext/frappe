@@ -90,20 +90,163 @@ def send_sms(receiver_list: str | list[str], msg: str, sender_name: str = "", su
 		msgprint(_("Please Update SMS Settings"))
 
 
+def is_nested_path(path):
+	return "." in (path or "") or "[" in (path or "")
+
+
+def validate_nested_params_for_json_mode(sms_settings, use_json):
+	if use_json:
+		return
+
+	nested_params = []
+	if is_nested_path(sms_settings.message_parameter):
+		nested_params.append(sms_settings.message_parameter)
+	if is_nested_path(sms_settings.receiver_parameter):
+		nested_params.append(sms_settings.receiver_parameter)
+
+	for d in sms_settings.get("parameters"):
+		if not d.header and is_nested_path(d.parameter):
+			nested_params.append(d.parameter)
+
+	if nested_params:
+		throw(
+			_(
+				"Nested SMS parameter paths require JSON mode. Set header Content-Type to application/json. Offending parameters: {0}"
+			).format(", ".join(sorted(set(nested_params))))
+		)
+
+
+def create_nested_param(data, key, value):
+	if "." not in key and "[" not in key:
+		data[key] = value
+		return
+
+	def parse_key_tokens(path):
+		tokens = []
+		for part in path.split("."):
+			if not part:
+				continue
+
+			cursor = 0
+			while cursor < len(part):
+				if part[cursor] == "[":
+					end = part.find("]", cursor)
+					if end == -1:
+						throw(
+							_(
+								"Invalid nested SMS parameter path: {0}. Missing closing ']' for an array index."
+							).format(path)
+						)
+
+					index_text = part[cursor + 1 : end].strip()
+					if not index_text.isdigit():
+						throw(
+							_(
+								"Invalid nested SMS parameter path: {0}. Array index '{1}' must be a non-negative integer."
+							).format(path, part[cursor + 1 : end])
+						)
+
+					tokens.append(int(index_text))
+					cursor = end + 1
+				else:
+					next_bracket = part.find("[", cursor)
+					if next_bracket == -1:
+						tokens.append(part[cursor:])
+						break
+					tokens.append(part[cursor:next_bracket])
+					cursor = next_bracket
+		return tokens
+
+	def get_container_name(container):
+		if isinstance(container, dict):
+			return "object"
+		if isinstance(container, list):
+			return "array"
+		return type(container).__name__
+
+	def throw_invalid_path(path, token, parent):
+		throw(
+			_(
+				"Invalid nested SMS parameter path '{0}': token '{1}' expects a different container, but found {2}."
+			).format(path, token, get_container_name(parent))
+		)
+
+	tokens = parse_key_tokens(key)
+	if not tokens:
+		throw(_("Invalid nested SMS parameter path: {0}").format(key))
+	if isinstance(tokens[0], int):
+		throw_invalid_path(key, tokens[0], data)
+
+	parent = data
+	for i, token in enumerate(tokens):
+		is_last = i == len(tokens) - 1
+		next_token = None if is_last else tokens[i + 1]
+
+		if isinstance(token, int):
+			if not isinstance(parent, list):
+				throw_invalid_path(key, token, parent)
+			while len(parent) <= token:
+				parent.append(None)
+
+			if is_last:
+				parent[token] = value
+				return
+
+			expected_container = list if isinstance(next_token, int) else dict
+			if parent[token] is None:
+				parent[token] = expected_container()
+			elif not isinstance(parent[token], expected_container):
+				throw_invalid_path(key, next_token, parent[token])
+			parent = parent[token]
+			continue
+
+		if not isinstance(parent, dict):
+			throw_invalid_path(key, token, parent)
+		if is_last:
+			parent[token] = value
+			return
+
+		expected_container = list if isinstance(next_token, int) else dict
+		if token not in parent:
+			parent[token] = expected_container()
+		elif not isinstance(parent[token], expected_container):
+			throw_invalid_path(key, next_token, parent[token])
+		parent = parent[token]
+
+
+def is_json_content_type(headers):
+	if not headers:
+		return False
+
+	content_type = None
+	for key, value in headers.items():
+		if isinstance(key, str) and key.lower() == "content-type":
+			content_type = value
+			break
+
+	if not isinstance(content_type, str):
+		return False
+
+	media_type = content_type.split(";", 1)[0].strip().lower()
+	return media_type == "application/json"
+
+
 def send_via_gateway(arg):
 	ss = frappe.get_doc("SMS Settings", "SMS Settings")
 	headers = get_headers(ss)
-	use_json = headers.get("Content-Type") == "application/json"
+	use_json = is_json_content_type(headers)
+	validate_nested_params_for_json_mode(ss, use_json)
 
 	message = frappe.safe_decode(arg.get("message"))
-	args = {ss.message_parameter: message}
+	args = {}
+	create_nested_param(args, ss.message_parameter, message)
 	for d in ss.get("parameters"):
 		if not d.header:
-			args[d.parameter] = d.value
+			create_nested_param(args, d.parameter, d.value)
 
 	success_list = []
 	for d in arg.get("receiver_list"):
-		args[ss.receiver_parameter] = d
+		create_nested_param(args, ss.receiver_parameter, d)
 		status = send_request(ss.sms_gateway_url, args, headers, ss.use_post, use_json)
 
 		if 200 <= status < 300:
@@ -123,7 +266,7 @@ def get_headers(sms_settings=None):
 	headers = {"Accept": "text/plain, text/html, */*"}
 	for d in sms_settings.get("parameters"):
 		if d.header == 1:
-			headers.update({d.parameter: d.value})
+			headers[d.parameter] = d.value
 
 	return headers
 
