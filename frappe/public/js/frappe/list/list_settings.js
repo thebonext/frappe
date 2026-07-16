@@ -61,10 +61,10 @@ export default class ListSettings {
 				if (layout && me.listview.list_filter.can_edit_layout(layout)) {
 					me.listview.list_filter
 						.update_layout_columns(layout, me.fields, { debounce: false })
-						.then(() => {
+						.then(async () => {
+							await me.listview.setup_fields();
 							me.listview.setup_columns(me.fields);
-							me.listview.render_header(true);
-							me.listview.apply_column_widths?.();
+							me.listview.refresh(true);
 							me.dialog.hide();
 						});
 					return;

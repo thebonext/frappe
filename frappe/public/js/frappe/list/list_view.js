@@ -219,6 +219,7 @@ frappe.views.ListView = class ListView extends frappe.views.BaseList {
 		let fields = [].concat(
 			frappe.model.std_fields_list,
 			this.get_fields_in_list_view(),
+			this.get_active_layout_fieldnames(),
 			[this.meta.title_field, this.meta.image_field],
 			this.settings.add_fields || [],
 			this.meta.track_seen ? "_seen" : null,
@@ -263,6 +264,21 @@ frappe.views.ListView = class ListView extends frappe.views.BaseList {
 				this._add_field(df.options);
 			}
 		});
+	}
+
+	get_active_layout_fieldnames() {
+		// Columns of the active saved layout are not driven by `in_list_view`,
+		// so include them explicitly to make sure their cells are fetched.
+		if (
+			!this.list_filter?.active_layout_name ||
+			this.list_filter.active_layout_name === "default_layout"
+		) {
+			return [];
+		}
+		const columns = this.list_filter.get_layout_columns(this.list_filter.get_active_layout());
+		return (columns || [])
+			.map((col) => col.fieldname)
+			.filter((fieldname) => fieldname && fieldname !== "status_field");
 	}
 
 	patch_refresh_and_load_lib() {
@@ -371,10 +387,12 @@ frappe.views.ListView = class ListView extends frappe.views.BaseList {
 		this.show_restricted_list_indicator_if_applicable();
 	}
 
-	refresh_columns(meta, list_view_settings) {
+	async refresh_columns(meta, list_view_settings) {
 		this.meta = meta;
 		this.tags_shown = list_view_settings?.show_tags;
 		this.list_view_settings = list_view_settings;
+
+		await this.setup_fields();
 
 		this.setup_columns();
 		this.refresh();
