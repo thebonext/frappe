@@ -367,7 +367,7 @@ export const ListFilterMenu = {
 		lv.sort_order = sort_order;
 		lv.sort_selector?.set_value(sort_by, sort_order);
 
-		const apply_columns = () => {
+		const apply_columns = async () => {
 			lv.column_max_widths = {};
 			if (columns?.length) {
 				columns.forEach((col) => {
@@ -379,6 +379,9 @@ export const ListFilterMenu = {
 			} else {
 				lv.setup_columns();
 			}
+			// The columns changed, so rebuild the fields to fetch. Otherwise the
+			// layout's columns are rendered without being queried and stay blank.
+			await lv.setup_fields();
 		};
 
 		const finish = () => {
@@ -388,12 +391,11 @@ export const ListFilterMenu = {
 		const filter_area = lv.filter_area;
 		if (!filter_area) {
 			lv.filters = filters || [];
-			apply_columns();
-			if (refresh) {
-				return lv.refresh(true).then(finish, finish);
-			}
-			finish();
-			return Promise.resolve();
+			return apply_columns()
+				.then(() => {
+					if (refresh) return lv.refresh(true);
+				})
+				.then(finish, finish);
 		}
 
 		filter_area.trigger_refresh = false;
@@ -403,7 +405,9 @@ export const ListFilterMenu = {
 			.then(() => {
 				filter_area.trigger_refresh = true;
 				lv.filters = filters || [];
-				apply_columns();
+				return apply_columns();
+			})
+			.then(() => {
 				if (refresh) return lv.refresh(true);
 			})
 			.then(finish, finish);
