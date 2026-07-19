@@ -28,6 +28,7 @@ from frappe.tests.test_api import FrappeAPITestCase
 from frappe.tests.utils import toggle_test_mode
 from frappe.utils import get_url
 from frappe.utils.data import orjson_dumps
+from frappe.utils.user import add_system_manager
 from frappe.www.login import sanitize_redirect
 
 user_module = frappe.core.doctype.user.user
@@ -72,6 +73,49 @@ class TestUser(IntegrationTestCase):
 
 		delete_contact(new_user.name)
 		frappe.delete_doc("User", new_user.name)
+
+	def test_new_users_get_stable_series_name(self):
+		email = f"{frappe.generate_hash()}@example.com"
+		user = frappe.get_doc(doctype="User", email=email, first_name="Series").insert()
+		self.addCleanup(frappe.delete_doc, "User", user.name, force=True)
+
+		self.assertRegex(user.name, r"^USER-\d{5}$")
+		self.assertEqual(user.email, email)
+		self.assertEqual(frappe.get_user_by_email(email), user.name)
+
+	def test_new_system_manager_gets_stable_series_name(self):
+		email = f"{frappe.generate_hash()}@example.com"
+		user = add_system_manager(email, first_name="Series")
+		self.addCleanup(frappe.delete_doc, "User", user.name, force=True)
+
+		self.assertRegex(user.name, r"^USER-\d{5}$")
+		self.assertEqual(user.email, email)
+
+	def test_email_can_change_without_renaming_user(self):
+		user = frappe.get_doc("User", "test1@example.com")
+		original_name = user.name
+		user.email = "  RENAMED.TEST1@EXAMPLE.COM "
+		user.save()
+
+		self.assertEqual(user.name, original_name)
+		self.assertEqual(user.email, "renamed.test1@example.com")
+		self.assertEqual(frappe.get_user_by_email(user.email), original_name)
+
+	def test_new_user_email_shows_email_as_login_id(self):
+		html = frappe.render_template(
+			"templates/emails/new_user.html",
+			{
+				"first_name": "Test",
+				"last_name": None,
+				"site_url": "https://example.com",
+				"user": "USER-00001",
+				"email": "test@example.com",
+				"link": "https://example.com/reset",
+				"created_by": "Administrator",
+			},
+		)
+		self.assertIn("<b>test@example.com</b>", html)
+		self.assertNotIn("USER-00001", html)
 
 	def test_delete(self):
 		frappe.get_doc("User", "test@example.com").add_roles("_Test Role 2")
@@ -300,7 +344,7 @@ class TestUser(IntegrationTestCase):
 		self.assertEqual(res1.status_code, 200)
 		self.assertEqual(res2.status_code, 429)
 
-	def test_user_rename(self):
+	def test_user_rename_is_disabled(self):
 		old_name = "test_user_rename@example.com"
 		new_name = "test_user_rename_new@example.com"
 		user = frappe.get_doc(
@@ -314,10 +358,12 @@ class TestUser(IntegrationTestCase):
 			}
 		).insert(ignore_permissions=True, ignore_if_duplicate=True)
 
-		frappe.rename_doc("User", user.name, new_name)
-		self.assertTrue(frappe.db.exists("Notification Settings", new_name))
-
-		frappe.delete_doc("User", new_name)
+		self.addCleanup(frappe.delete_doc, "User", user.name, force=True)
+		with (
+			patch.object(frappe.get_meta("User"), "allow_rename", 0),
+			self.assertRaises(frappe.ValidationError),
+		):
+			frappe.rename_doc("User", user.name, new_name)
 
 	def test_signup(self):
 		import frappe.website.utils
@@ -339,15 +385,15 @@ class TestUser(IntegrationTestCase):
 			sign_up(random_user, random_user_name, "/welcome"),
 			(1, "Please check your email for verification"),
 		)
-		self.assertEqual(
-			frappe.cache.hget("redirect_after_login", random_user), sanitize_redirect("/welcome")
-		)
+		user_id = frappe.get_user_by_email(random_user)
+		self.assertIsNotNone(user_id)
+		self.assertEqual(frappe.cache.hget("redirect_after_login", user_id), sanitize_redirect("/welcome"))
 
 		# re-register
 		self.assertTupleEqual(sign_up(random_user, random_user_name, "/welcome"), (0, "Already Registered"))
 
 		# disabled user
-		user = frappe.get_doc("User", random_user)
+		user = frappe.get_doc("User", user_id)
 		user.enabled = 0
 		user.save()
 

@@ -718,7 +718,7 @@ def disable_user(context: CliCtxObj, email):
 	site = get_site(context)
 	with frappe.init_site(site):
 		frappe.connect()
-		user = frappe.get_doc("User", email)
+		user = frappe.get_doc("User", frappe.get_user_by_email(email))
 		user.enabled = 0
 		user.save(ignore_permissions=True)
 		frappe.db.commit()
@@ -1602,7 +1602,6 @@ def add_new_user(
 	user = frappe.new_doc("User")
 	user.update(
 		{
-			"name": email,
 			"email": email,
 			"enabled": 1,
 			"first_name": first_name or email,

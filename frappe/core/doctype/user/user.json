@@ -1,7 +1,7 @@
 {
  "actions": [],
  "allow_import": 1,
- "allow_rename": 1,
+ "allow_rename": 0,
  "creation": "2022-01-10 17:29:51.672911",
  "description": "Represents a User in the system.",
  "doctype": "DocType",
@@ -140,7 +140,9 @@
    "oldfieldname": "email",
    "oldfieldtype": "Data",
    "options": "Email",
-   "reqd": 1
+   "permlevel": 1,
+   "reqd": 1,
+   "unique": 1
   },
   {
    "fieldname": "first_name",
@@ -948,7 +950,8 @@
  "quick_entry": 1,
  "route": "user",
  "row_format": "Dynamic",
- "search_fields": "full_name",
+ "search_fields": "full_name,email,username",
+ "show_title_field_in_link": 1,
  "show_name_in_global_search": 1,
  "sort_field": "creation",
  "sort_order": "DESC",

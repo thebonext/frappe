@@ -21,6 +21,7 @@ from frappe.desk.doctype.notification_settings.notification_settings import (
 )
 from frappe.desk.notifications import clear_notifications
 from frappe.model.document import Document
+from frappe.model.naming import make_autoname
 from frappe.query_builder import DocType
 from frappe.rate_limiter import rate_limit
 from frappe.sessions import clear_sessions
@@ -193,12 +194,12 @@ class User(Document):
 		self.flags.ignore_save_passwords = ["new_password"]
 
 	def autoname(self):
-		"""set name as Email Address"""
+		"""Assign a stable ID to new users."""
 		if self.get("is_admin") or self.get("is_guest"):
 			self.name = self.first_name
 		else:
 			self.email = self.email.strip().lower()
-			self.name = self.email
+			self.name = make_autoname("USER-.#####", "User")
 
 	def onload(self):
 		from frappe.utils.modules import get_modules_from_all_apps
@@ -222,9 +223,8 @@ class User(Document):
 		if not frappe.in_test:
 			self.password_strength_test()
 
-		if self.name not in STANDARD_USERS:
-			self.email = self.name
-			self.validate_email_type(self.name)
+		self.email = self.email.strip().lower()
+		self.validate_email_type(self.email)
 
 		self.move_role_profile_name_to_role_profiles()
 		self.populate_role_profile_roles()
@@ -578,6 +578,7 @@ class User(Document):
 		args = {
 			"first_name": self.first_name or self.last_name or "user",
 			"user": self.name,
+			"email": self.email,
 			"title": subject,
 			"login_url": get_url(),
 			"created_by": created_by,
@@ -671,47 +672,10 @@ class User(Document):
 			invite_doc.user = None
 			invite_doc.save(ignore_permissions=True)
 
-	def before_rename(self, old_name, new_name, merge=False):
-		# if merging, delete the old user notification settings
-		if merge:
-			frappe.delete_doc("Notification Settings", old_name, ignore_permissions=True)
-
-		frappe.clear_cache(user=old_name)
-		self.validate_rename(old_name, new_name)
-
-	def validate_rename(self, old_name, new_name):
-		# do not allow renaming administrator and guest
-		if old_name in STANDARD_USERS:
-			throw(_("User {0} cannot be renamed").format(self.name))
-
-		self.validate_email_type(new_name)
-
 	def validate_email_type(self, email):
 		from frappe.utils import validate_email_address
 
 		validate_email_address(email.strip(), True)
-
-	def after_rename(self, old_name, new_name, merge=False):
-		tables = frappe.db.get_tables()
-		for tab in tables:
-			desc = frappe.db.get_table_columns_description(tab)
-			has_fields = [d.get("name") for d in desc if d.get("name") in ["owner", "modified_by"]]
-			for field in has_fields:
-				frappe.db.sql(
-					"""UPDATE `{}`
-					SET `{}` = {}
-					WHERE `{}` = {}""".format(tab, field, "%s", field, "%s"),
-					(new_name, old_name),
-				)
-
-		if frappe.db.exists("Notification Settings", old_name):
-			frappe.rename_doc("Notification Settings", old_name, new_name, force=True, show_alert=False)
-
-		# set email
-		frappe.db.set_value("User", new_name, "email", new_name)
-
-		clear_sessions(user=old_name, force=True)
-		clear_sessions(user=new_name, force=True)
 
 	def append_roles(self, *roles):
 		"""Add roles to user"""
@@ -860,7 +824,9 @@ class User(Document):
 		login_with_mobile = cint(frappe.get_system_settings("allow_login_using_mobile_number"))
 		login_with_username = cint(frappe.get_system_settings("allow_login_using_user_name"))
 
-		or_filters = [{"name": user_name}]
+		or_filters = [{"email": user_name}]
+		if user_name == "Administrator":
+			or_filters.append({"name": user_name})
 		if login_with_mobile:
 			or_filters.append({"mobile_no": user_name})
 		if login_with_username:
@@ -1184,7 +1150,10 @@ def reset_password(user: str) -> None:
 	# via different messages or HTTP status codes (CWE-204).
 
 	try:
-		user_doc: User = frappe.get_doc("User", user)
+		user_name = frappe.get_user_by_email(user)
+		if not user_name:
+			raise frappe.DoesNotExistError
+		user_doc: User = frappe.get_doc("User", user_name)
 		if user_doc.name != "Administrator" and user_doc.enabled:
 			user_doc.validate_reset_password()
 			user_doc._reset_password(send_email=True)
