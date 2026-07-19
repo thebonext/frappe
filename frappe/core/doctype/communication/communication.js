@@ -6,8 +6,8 @@ frappe.ui.form.on("Communication", {
 		frm.set_query("reference_doctype", function () {
 			return {
 				filters: {
-					issingle: 0,
 					istable: 0,
+					hide_toolbar: 0,
 				},
 			};
 		});
