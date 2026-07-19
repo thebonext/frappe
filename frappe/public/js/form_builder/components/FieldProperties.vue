@@ -27,6 +27,7 @@ const LAYOUT_OVERRIDE_PROPS = new Set([
 ]);
 
 let docfield_df = computed(() => {
+	let selected_fieldtype = store.form.selected_field?.fieldtype;
 	let fields = store.get_docfields.filter((df) => {
 		// Layout mode: only show overrideable properties
 		if (store.is_layout_form && !LAYOUT_OVERRIDE_PROPS.has(df.fieldname)) {
@@ -43,19 +44,13 @@ let docfield_df = computed(() => {
 			return false;
 		}
 
+		// Centralized fieldtype-vs-property applicability check.
+		if (!frappe.model.is_property_applicable(df.fieldname, selected_fieldtype)) {
+			return false;
+		}
+
 		if (df.fieldname === "fetch_from") {
 			df.fieldtype = "Fetch From";
-		}
-
-		if (
-			["fetch_from", "fetch_if_empty"].includes(df.fieldname) &&
-			in_list(frappe.model.no_value_type, store.form.selected_field.fieldtype)
-		) {
-			return false;
-		}
-
-		if (df.fieldname === "reqd" && store.form.selected_field.fieldtype === "Check") {
-			return false;
 		}
 
 		if (df.fieldname === "options") {
