@@ -219,11 +219,25 @@ def execute_child_queries(queries, result):
 
 
 def prepare_query(query):
-	from frappe.utils.safe_exec import SERVER_SCRIPT_FILE_PREFIX, check_safe_sql_query
+	params = None
+	try:
+		custom_prepare = object.__getattribute__(query, "_frappe_prepare_query")
+	except AttributeError:
+		custom_prepare = None
 
-	param_collector = NamedParameterWrapper()
-	query = query.get_sql(param_wrapper=param_collector)
+	if custom_prepare:
+		prepared_query, params = custom_prepare()
+		if params is not None:
+			query = prepared_query
+
+	if params is None:
+		param_collector = NamedParameterWrapper()
+		query = query.get_sql(param_wrapper=param_collector)
+		params = param_collector.parameters
+
 	if frappe.local.flags.get("in_safe_exec", False):
+		from frappe.utils.safe_exec import SERVER_SCRIPT_FILE_PREFIX, check_safe_sql_query
+
 		if not check_safe_sql_query(query, throw=False):
 			callstack = inspect.stack()
 
@@ -241,10 +255,12 @@ def prepare_query(query):
 				raise frappe.PermissionError("Only SELECT SQL allowed in scripting")
 
 	if frappe.local.flags.get("in_render_safe_exec", False):
+		from frappe.utils.safe_exec import check_safe_sql_query
+
 		check_safe_sql_query(query, throw=True)
 
 	assert isinstance(query, str), "prepared query must be a SQL string"
-	return query, param_collector.parameters
+	return query, params
 
 
 def patch_query_execute():
@@ -310,3 +326,6 @@ def patch_all():
 	patch_query_aggregation()
 	patch_get_query()
 	patch_like_operators()
+	from frappe.query_builder.rust import patch_querybuilder_get_sql
+
+	patch_querybuilder_get_sql()

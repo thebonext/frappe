@@ -20,7 +20,7 @@ from frappe.database.utils import (
 	get_doctype_sort_info,
 )
 from frappe.model import CORE_DOCTYPES as PERMITTED_CORE_DOCTYPES
-from frappe.model import OPTIONAL_FIELDS, get_permitted_fields
+from frappe.model import DEFAULT_FIELDS, OPTIONAL_FIELDS, get_permitted_fields
 from frappe.model.base_document import DOCTYPES_FOR_DOCTYPE
 from frappe.model.document import Document
 from frappe.query_builder import Criterion, Field, Order, functions
@@ -38,6 +38,21 @@ CORE_DOCTYPES = DOCTYPES_FOR_DOCTYPE | frozenset(
 		"Series",
 	)
 )
+
+FAST_UNSUPPORTED_FILTER_VALUE_TYPES = (Document, datetime.date, datetime.datetime, list, tuple, set)
+
+SIMPLE_SQL_OPERATORS = {
+	"=": "=",
+	"!=": "<>",
+	">": ">",
+	"<": "<",
+	">=": ">=",
+	"<=": "<=",
+	"like": "LIKE",
+	"not like": "NOT LIKE",
+	"in": "IN",
+	"not in": "NOT IN",
+}
 
 
 def _apply_date_field_filter_conversion(value, operator: str, doctype: str, field):
@@ -142,6 +157,18 @@ SIMPLE_FIELD_PATTERN = re.compile(r"^\w+$")
 FUNCTION_CALL_PATTERN = re.compile(r"^\s*[a-zA-Z_][a-zA-Z0-9_]*\s*\(", flags=re.ASCII)
 
 
+@lru_cache
+def _get_additional_filters_config_cached():
+	return get_additional_filters_from_hooks()
+
+
+@frappe.request_cache
+def _get_permission_query_condition_methods(doctype: str):
+	hooks = frappe.get_hooks("permission_query_conditions", {})
+	condition_methods = hooks.get(doctype, []) + hooks.get("*", [])
+	return tuple(frappe.get_attr(method) for method in condition_methods)
+
+
 # Pattern to validate field names in SELECT:
 # Allows: name, `name`, name as alias, `name` as alias, table.name, table.name as alias
 # Also allows backtick-qualified identifiers with spaces/hyphens:
@@ -198,6 +225,10 @@ FUNCTION_MAPPING = {
 
 # Functions that accept '*' as an argument (e.g., COUNT(*))
 STAR_ALLOWED_FUNCTIONS = frozenset(("COUNT",))
+
+# Common aggregate dictionaries are used heavily by ORM callers and microbenchmarks.
+# Keep this path narrow so nested functions/operators continue through the full parser.
+SIMPLE_SINGLE_ARG_FUNCTIONS = frozenset(("COUNT", "SUM", "AVG", "MAX", "MIN"))
 
 # Mapping from operator names to pypika Arithmetic enum values
 # Operators use dict format: {"ADD": [left, right], "as": "alias"}
@@ -263,6 +294,8 @@ class Engine:
 		self.field_aliases = set()
 		self.db_query_compat = db_query_compat
 		self.permitted_fields_cache = {}  # Cache for get_permitted_fields results
+		self.permission_type_cache = {}
+		self.additional_filters_config = None
 		self.is_aggregate_query = False
 		self._grouped_queries = set()
 		self._joined_link_tables = []
@@ -274,9 +307,32 @@ class Engine:
 			self.doctype = get_doctype_name(table.get_sql())
 		else:
 			self.doctype = table
-			self.table = qb.DocType(table)
 
 		assert isinstance(self.doctype, str) and self.doctype, "doctype must be a non-empty string"
+
+		tried_fast_rust_select_query = False
+		if not isinstance(table, Table) and not self.apply_permissions:
+			tried_fast_rust_select_query = True
+			if fast_query := self._try_build_fast_rust_select_query(
+				table_name=frappe.utils.get_table_name(table),
+				fields=fields,
+				filters=filters,
+				order_by=order_by,
+				group_by=group_by,
+				limit=limit,
+				offset=offset,
+				distinct=distinct,
+				for_update=for_update,
+				update=update,
+				into=into,
+				delete=delete,
+				or_filters=or_filters,
+				db_query_compat=db_query_compat,
+			):
+				return fast_query
+
+		if not isinstance(table, Table):
+			self.table = qb.DocType(table)
 
 		if self.apply_permissions:
 			self.check_select_permission()
@@ -284,6 +340,24 @@ class Engine:
 			self.permission_table = (
 				qb.DocType(self.permission_doctype) if self.permission_doctype != self.doctype else self.table
 			)
+
+		if not tried_fast_rust_select_query:
+			if fast_query := self._try_build_fast_rust_select_query(
+				fields=fields,
+				filters=filters,
+				order_by=order_by,
+				group_by=group_by,
+				limit=limit,
+				offset=offset,
+				distinct=distinct,
+				for_update=for_update,
+				update=update,
+				into=into,
+				delete=delete,
+				or_filters=or_filters,
+				db_query_compat=db_query_compat,
+			):
+				return fast_query
 
 		is_select = False
 		if update:
@@ -294,6 +368,19 @@ class Engine:
 			self.query = qb.from_(self.table, immutable=False).delete()
 		else:
 			self.query = qb.from_(self.table, immutable=False)
+			if self.apply_permissions:
+				if fast_query := self._try_build_fast_rust_permitted_select_query(
+					fields=fields,
+					filters=filters,
+					order_by=order_by,
+					group_by=group_by,
+					limit=limit,
+					offset=offset,
+					distinct=distinct,
+					for_update=for_update,
+					or_filters=or_filters,
+				):
+					return fast_query
 			self.apply_fields(fields)
 			is_select = True
 
@@ -357,6 +444,539 @@ class Engine:
 		self.query.immutable = True
 		return self.query
 
+	def _try_build_fast_rust_select_query(
+		self,
+		*,
+		table_name: str | None = None,
+		fields,
+		filters,
+		order_by,
+		group_by,
+		limit,
+		offset,
+		distinct,
+		for_update,
+		update,
+		into,
+		delete,
+		or_filters,
+		db_query_compat,
+	):
+		if (
+			self.apply_permissions
+			or for_update
+			or update
+			or into
+			or delete
+			or or_filters
+			or (group_by and self.is_postgres)
+		):
+			return None
+		if db_query_compat and not self._can_fast_path_db_query_compat_order_by(order_by):
+			return None
+
+		if limit is not None and (not isinstance(limit, int) or limit < 0):
+			return None
+		if offset is not None and (not isinstance(offset, int) or offset < 0):
+			return None
+		if offset and not limit and not self.is_postgres:
+			return None
+
+		try:
+			from frappe.query_builder.rust import (
+				RustRawSelectQuery,
+				is_enabled,
+				render_simple_select_query_prepared,
+				render_simple_select_query_prepared_one_filter,
+			)
+		except Exception:
+			return None
+
+		if not is_enabled():
+			return None
+
+		select_spec = self._try_parse_fast_select_fields(fields)
+		if select_spec is None:
+			return None
+		field_names, select_sqls = select_spec
+
+		groupby_specs = self._try_parse_fast_group_by(group_by)
+		if groupby_specs is None:
+			return None
+
+		orderby_specs = self._try_parse_fast_order_by(order_by)
+		if orderby_specs is None:
+			return None
+
+		single_filter_spec = None
+		if not groupby_specs and select_sqls is None:
+			single_filter_spec = self._try_parse_fast_single_filter(filters)
+
+		if single_filter_spec is None:
+			filter_specs = self._try_parse_fast_select_filters(filters)
+			if filter_specs is None:
+				return None
+		else:
+			filter_specs = [single_filter_spec]
+
+		render_args = (
+			table_name or self.table._table_name,
+			field_names,
+			filter_specs,
+		)
+		render_kwargs = {
+			"orderbys": orderby_specs,
+			"quote_char": self.query_quote_char,
+			"limit": limit,
+			"offset": offset,
+			"distinct": distinct,
+			"groupbys": groupby_specs,
+			"select_sqls": select_sqls,
+		}
+		if single_filter_spec is not None and single_filter_spec[1] not in ("IN", "NOT IN"):
+			field, operator, value = single_filter_spec
+			prepared_sql, params = render_simple_select_query_prepared_one_filter(
+				render_args[0],
+				field_names,
+				field,
+				operator,
+				value,
+				orderbys=orderby_specs,
+				quote_char=self.query_quote_char,
+				limit=limit,
+				offset=offset,
+				distinct=distinct,
+			)
+		else:
+			prepared_sql, params = render_simple_select_query_prepared(*render_args, **render_kwargs)
+		return RustRawSelectQuery(
+			None,
+			prepared_sql,
+			params,
+			literal_render_args=render_args,
+			literal_render_kwargs=render_kwargs,
+		)
+
+	def _try_build_fast_rust_permitted_select_query(
+		self,
+		*,
+		fields,
+		filters,
+		order_by,
+		group_by,
+		limit,
+		offset,
+		distinct,
+		for_update,
+		or_filters,
+	):
+		if (
+			not self.apply_permissions
+			or self.permission_doctype != self.doctype
+			or for_update
+			or group_by
+			or self.is_postgres
+		):
+			return None
+
+		if limit is not None and (not isinstance(limit, int) or limit < 0):
+			return None
+		if offset is not None and (not isinstance(offset, int) or offset < 0):
+			return None
+		if offset and not limit and not self.is_postgres:
+			return None
+
+		try:
+			from frappe.query_builder.rust import (
+				RustLazyRawSelectQuery,
+				is_enabled,
+			)
+		except Exception:
+			return None
+
+		if not is_enabled():
+			return None
+
+		select_spec = self._try_parse_fast_select_fields(fields)
+		if select_spec is None:
+			return None
+		field_names, select_sqls = select_spec
+		if select_sqls is not None or field_names == ["*"]:
+			return None
+
+		filter_specs = self._try_parse_fast_select_filters(filters)
+		if filter_specs is None:
+			return None
+		or_filter_specs = self._try_parse_fast_select_filters(or_filters)
+		if or_filter_specs is None:
+			return None
+
+		orderby_specs = self._try_parse_fast_effective_order_by(order_by)
+		if orderby_specs is None:
+			return None
+
+		permitted_field_names = self._filter_fast_permitted_select_fields(field_names)
+		if permitted_field_names is None:
+			return None
+
+		for filter_field, _operator, _value in (*filter_specs, *or_filter_specs):
+			self.check_filter_field_permission(self.doctype, filter_field)
+
+		if order_by and order_by != DefaultOrderBy:
+			for order_field, _ in orderby_specs:
+				self.check_filter_field_permission(self.doctype, order_field)
+
+		if self.get_permission_conditions(self.permission_doctype, self.permission_table):
+			return None
+
+		query = RustLazyRawSelectQuery(
+			self.table._table_name,
+			permitted_field_names,
+			filter_specs,
+			or_filter_specs,
+			orderbys=orderby_specs,
+			quote_char=self.query_quote_char,
+			limit=limit,
+			offset=offset or None,
+			distinct=distinct,
+		)
+		query._doctype = self.doctype
+		query._fields_list = [self.table[field] for field in permitted_field_names]
+		return query
+
+	def _filter_fast_permitted_select_fields(self, field_names: list[str]) -> list[str] | None:
+		permission_type = self.get_permission_type(self.doctype, self.parent_doctype)
+		permitted_fields = self._get_cached_permitted_fields(
+			self.doctype,
+			self.parent_doctype,
+			permission_type,
+		)
+		allowed_fields = [
+			field for field in field_names if field in OPTIONAL_FIELDS or field in permitted_fields
+		]
+		return allowed_fields or ["name"]
+
+	def _try_parse_fast_effective_order_by(self, order_by: str | None) -> list[tuple[str, str]] | None:
+		if order_by and order_by != DefaultOrderBy:
+			return self._try_parse_fast_order_by(order_by)
+
+		sort_field, sort_order = get_doctype_sort_info(self.doctype)
+		if "," in sort_field:
+			return None
+
+		field_name = sort_field.strip()
+		if not field_name or field_name.isdigit() or not SIMPLE_FIELD_PATTERN.match(field_name):
+			return None
+
+		spec_order = sort_order.lower()
+		if spec_order not in {"asc", "desc"}:
+			return None
+
+		if self.db_query_compat:
+			order_direction = "DESC" if spec_order == "desc" else "ASC"
+		else:
+			order_direction = "ASC" if spec_order == "asc" else "DESC"
+		return [(field_name, order_direction)]
+
+	def _can_fast_path_db_query_compat_order_by(self, order_by: str | None) -> bool:
+		if not order_by:
+			return True
+		if order_by == DefaultOrderBy or not isinstance(order_by, str):
+			return False
+
+		for declaration in order_by.split(","):
+			parts = declaration.strip().split()
+			if not parts:
+				continue
+			if len(parts) != 2 or parts[1].lower() not in {"asc", "desc"}:
+				return False
+		return True
+
+	@property
+	def query_quote_char(self) -> str:
+		return '"' if self.is_postgres else "`"
+
+	def _try_parse_fast_select_fields(self, fields) -> tuple[list[str], list[str] | None] | None:
+		if not fields:
+			return ["name"], None
+
+		if isinstance(fields, str):
+			field_names = self._try_parse_fast_simple_field_string(fields)
+			return (field_names, None) if field_names is not None else None
+
+		if not isinstance(fields, list | tuple):
+			return None
+
+		field_names = []
+		select_sqls = []
+		needs_select_sqls = False
+		for field in fields:
+			if isinstance(field, str) and not field.isdigit() and SIMPLE_FIELD_PATTERN.match(field):
+				field_names.append(field)
+				select_sqls.append(self._quote_fast_identifier(field))
+				continue
+			if isinstance(field, dict) and (select_sql := self._try_render_fast_aggregate_select(field)):
+				field_names.append("")
+				select_sqls.append(select_sql)
+				needs_select_sqls = True
+				continue
+			return None
+
+		return field_names, select_sqls if needs_select_sqls else None
+
+	def _try_parse_fast_simple_field_string(self, fields: str) -> list[str] | None:
+		if "," not in fields:
+			field = fields.strip()
+			if field == "*":
+				return ["*"]
+			if field and not field.isdigit() and SIMPLE_FIELD_PATTERN.match(field):
+				return [field]
+			return None
+
+		field_names = []
+		for field in COMMA_PATTERN.split(fields):
+			field = field.strip()
+			if not field:
+				continue
+			if field == "*":
+				if field_names:
+					return None
+				return ["*"]
+			if field.isdigit() or not SIMPLE_FIELD_PATTERN.match(field):
+				return None
+			field_names.append(field)
+		return field_names or None
+
+	def _try_render_fast_aggregate_select(self, field: dict) -> str | None:
+		function_name = None
+		alias = None
+		function_args = None
+
+		for key, value in field.items():
+			if key.lower() == "as":
+				alias = value
+				continue
+			if function_name is not None:
+				return None
+			function_name = key
+			function_args = value
+
+		if function_name not in SIMPLE_SINGLE_ARG_FUNCTIONS:
+			return None
+
+		if alias:
+			try:
+				self._validate_simple_alias(alias)
+			except Exception:
+				return None
+
+		if isinstance(function_args, str):
+			arg = function_args.strip()
+			if not arg:
+				return None
+			if arg == "*":
+				if function_name not in STAR_ALLOWED_FUNCTIONS:
+					return None
+				arg_sql = "*"
+			elif SIMPLE_FIELD_PATTERN.match(arg):
+				arg_sql = self._quote_fast_identifier(arg)
+			else:
+				return None
+		elif isinstance(function_args, int | float):
+			arg_sql = str(function_args)
+		else:
+			return None
+
+		select_sql = f"{function_name}({arg_sql})"
+		if alias:
+			select_sql = f"{select_sql} {self._quote_fast_identifier(alias)}"
+		return select_sql
+
+	def _try_parse_fast_single_filter(self, filters) -> tuple[str, str, Any] | None:
+		if isinstance(filters, FilterValue):
+			filter_item = ("name", filters)
+		elif isinstance(filters, dict):
+			if len(filters) != 1:
+				return None
+			filter_item = next(iter(filters.items()))
+		elif isinstance(filters, list | tuple):
+			if len(filters) != 1:
+				return None
+			filter_value = filters[0]
+			if not isinstance(filter_value, list | tuple):
+				return None
+			filter_item = self._normalize_fast_list_filter(filter_value)
+			if filter_item is None:
+				return None
+		else:
+			return None
+
+		return self._try_parse_fast_single_filter_item(filter_item)
+
+	def _try_parse_fast_single_filter_item(self, filter_item) -> tuple[str, str, Any] | None:
+		field, filter_value = filter_item
+		if not isinstance(field, str) or not SIMPLE_FIELD_PATTERN.match(field):
+			return None
+
+		operator = "="
+		value = filter_value
+		if isinstance(filter_value, list | tuple):
+			if len(filter_value) != 2:
+				return None
+			operator, value = filter_value
+
+		if not isinstance(operator, str):
+			return None
+
+		sql_operator = SIMPLE_SQL_OPERATORS.get(operator.casefold())
+		if sql_operator is None:
+			return None
+
+		value = convert_to_value(value)
+		if sql_operator in ("IN", "NOT IN"):
+			if not isinstance(value, list | tuple):
+				return None
+			if not value:
+				return None
+			if self._has_unsupported_fast_filter_value(value):
+				return None
+			return field, sql_operator, value
+
+		if isinstance(value, FAST_UNSUPPORTED_FILTER_VALUE_TYPES) or value is None:
+			return None
+
+		return field, sql_operator, value
+
+	def _try_parse_fast_select_filters(self, filters) -> list[tuple[str, str, Any]] | None:
+		if filters is None:
+			return []
+
+		if isinstance(filters, FilterValue):
+			filters = {"name": convert_to_value(filters)}.items()
+		elif isinstance(filters, dict):
+			filters = filters.items()
+		elif isinstance(filters, list | tuple):
+			if not filters:
+				return []
+			if all(isinstance(d, FilterValue) for d in filters):
+				filters = [("name", ("in", tuple(convert_to_value(f) for f in filters)))]
+			elif all(isinstance(filter_item, list | tuple) for filter_item in filters):
+				filters = [self._normalize_fast_list_filter(filter_item) for filter_item in filters]
+				if any(filter_item is None for filter_item in filters):
+					return None
+			else:
+				return None
+		else:
+			return None
+
+		filter_specs = []
+		for field, filter_value in filters:
+			if not isinstance(field, str) or not SIMPLE_FIELD_PATTERN.match(field):
+				return None
+
+			operator = "="
+			value = filter_value
+			if isinstance(filter_value, list | tuple):
+				if len(filter_value) != 2:
+					return None
+				operator, value = filter_value
+
+			if not isinstance(operator, str):
+				return None
+			sql_operator = SIMPLE_SQL_OPERATORS.get(operator.casefold())
+			if sql_operator is None:
+				return None
+
+			value = convert_to_value(value)
+			if sql_operator in ("IN", "NOT IN"):
+				if not isinstance(value, list | tuple):
+					return None
+				if not value:
+					return None
+				if self._has_unsupported_fast_filter_value(value):
+					return None
+				filter_specs.append((field, sql_operator, value))
+				continue
+
+			if isinstance(value, FAST_UNSUPPORTED_FILTER_VALUE_TYPES) or value is None:
+				return None
+
+			filter_specs.append((field, sql_operator, value))
+
+		return filter_specs
+
+	def _has_unsupported_fast_filter_value(self, values) -> bool:
+		for value in values:
+			if isinstance(value, FAST_UNSUPPORTED_FILTER_VALUE_TYPES):
+				return True
+		return False
+
+	def _try_parse_fast_group_by(self, group_by: str | None) -> list[str] | None:
+		if not group_by:
+			return []
+		if not isinstance(group_by, str) or "`" in group_by or "." in group_by:
+			return None
+
+		groupbys = []
+		for declaration in group_by.split(","):
+			field_name = declaration.strip()
+			if not field_name:
+				continue
+			if field_name.isdigit() or not SIMPLE_FIELD_PATTERN.match(field_name):
+				return None
+			groupbys.append(field_name)
+		return groupbys
+
+	def _quote_fast_identifier(self, value: str) -> str:
+		quote_char = self.query_quote_char
+		return f"{quote_char}{value.replace(quote_char, quote_char + quote_char)}{quote_char}"
+
+	def _normalize_fast_list_filter(self, filter_item) -> tuple[str, Any] | None:
+		match filter_item:
+			case [field, value]:
+				return field, value
+			case [field, operator, value]:
+				return field, (operator, value)
+			case [doctype, field, operator, value] if doctype == self.doctype:
+				return field, (operator, value)
+			case [doctype, field, operator, value, _] if doctype == self.doctype:
+				return field, (operator, value)
+			case _:
+				return None
+
+	def _try_parse_fast_order_by(self, order_by: str | None) -> list[tuple[str, str]] | None:
+		if not order_by:
+			return []
+		if order_by == DefaultOrderBy:
+			return None
+		if not isinstance(order_by, str) or "`" in order_by or "." in order_by:
+			return None
+
+		orderby_specs = []
+		for declaration in order_by.split(","):
+			if not (_order_by := declaration.strip()):
+				continue
+
+			parts = _order_by.split()
+			if len(parts) > 2:
+				return None
+
+			field_name = parts[0]
+			direction = parts[1].lower() if len(parts) == 2 else None
+			if (
+				field_name.isdigit()
+				or not SIMPLE_FIELD_PATTERN.match(field_name)
+				or (direction is not None and direction not in {"asc", "desc"})
+			):
+				return None
+
+			if self.db_query_compat:
+				order_direction = "DESC" if direction == "desc" else "ASC"
+			else:
+				order_direction = "ASC" if direction == "asc" else "DESC"
+			orderby_specs.append((field_name, order_direction))
+		return orderby_specs
+
 	def apply_fields(self, fields):
 		self.fields = self.parse_fields(fields)
 
@@ -373,15 +993,22 @@ class Engine:
 
 		self.query._child_queries = []
 		has_select_field = False
+		select_terms = []
 		for field in self.fields:
 			if isinstance(field, DynamicTableField):
+				if select_terms:
+					self.query = self.query.select(*select_terms)
+					select_terms = []
 				self.query = field.apply_select(self.query, engine=self)
 				has_select_field = True
 			elif isinstance(field, ChildQuery):
 				self.query._child_queries.append(field)
 			else:
-				self.query = self.query.select(field)
+				select_terms.append(field)
 				has_select_field = True
+
+		if select_terms:
+			self.query = self.query.select(*select_terms)
 
 		if not has_select_field:
 			self.query = self.query.select(self.table.name)
@@ -411,10 +1038,8 @@ class Engine:
 
 			# 1. Check for single simple filter [field, op, value] or [doctype, field, op, value]
 			if len(filters) in (3, 4) and isinstance(filters[1], str):
-				if (
-					filters[1].lower() in OPERATOR_MAP
-					or filters[1].lower() in get_additional_filters_from_hooks()
-				):
+				operator_name = filters[1].lower()
+				if operator_name in OPERATOR_MAP or operator_name in self._get_additional_filters_config():
 					self.apply_list_filters(filters, collect=collect)
 					return
 
@@ -570,7 +1195,7 @@ class Engine:
 		import operator as builtin_operator
 
 		"""Check hooks for custom_operator definitions"""
-		additional_filters_config = get_additional_filters_from_hooks()
+		additional_filters_config = self._get_additional_filters_config()
 		if operator.lower() in additional_filters_config:
 			f = frappe._dict(doctype=doctype or self.doctype, fieldname=field, operator=operator, value=value)
 			from frappe.model.db_query import get_additional_filter_field
@@ -850,7 +1475,7 @@ class Engine:
 		else:
 			# Assume it's a simple filter [field, op, value] etc.
 			field, value, operator, doctype = None, None, None, None
-			additional_filters_config = get_additional_filters_from_hooks()
+			additional_filters_config = self._get_additional_filters_config()
 			# Determine structure based on length and types
 			if (
 				len(condition) == 3
@@ -879,6 +1504,11 @@ class Engine:
 
 			# Use the helper method to build the criterion for the simple filter
 			return self._build_criterion_for_simple_filter(field, value, operator, doctype)
+
+	def _get_additional_filters_config(self):
+		if self.additional_filters_config is None:
+			self.additional_filters_config = _get_additional_filters_config_cached()
+		return self.additional_filters_config
 
 	def _validate_and_prepare_filter_field(self, field: str | Field, doctype: str | None = None) -> Field:
 		"""Validate field name for filters and return a pypika Field object. Handles dynamic fields."""
@@ -940,6 +1570,9 @@ class Engine:
 					frappe.ValidationError,
 					title=_("Invalid Filter"),
 				)
+			if not self.apply_permissions and not doctype and field in DEFAULT_FIELDS:
+				return self.table[field]
+
 			# It's a simple, valid fieldname like 'name' or 'creation'
 			target_doctype = doctype or self.doctype
 			target_fieldname = field
@@ -1023,6 +1656,8 @@ class Engine:
 
 				self.check_filter_field_permission(target_doctype, target_fieldname, parent_doctype_for_perm)
 				# Convert string field name to pypika Field object for the specified/current doctype
+				if target_doctype == self.doctype:
+					return self.table[target_fieldname]
 				return frappe.qb.DocType(target_doctype)[target_fieldname]
 
 	def check_select_field_permission(self, doctype: str, fieldname: str, parent_doctype: str | None = None):
@@ -1185,6 +1820,18 @@ class Engine:
 		if isinstance(fields, Term):
 			return [fields]
 
+		if isinstance(fields, str) and (
+			fields == "*"
+			or ("," not in fields and not fields.isdigit() and SIMPLE_FIELD_PATTERN.match(fields))
+		):
+			return [self.table.star if fields == "*" else self.table[fields]]
+
+		if (
+			isinstance(fields, list | tuple)
+			and (parsed_fields := self._try_parse_simple_field_list(fields)) is not None
+		):
+			return parsed_fields
+
 		initial_field_list = []
 		if isinstance(fields, str):
 			# Split comma-separated fields passed as a single string
@@ -1224,6 +1871,77 @@ class Engine:
 
 		return _fields
 
+	def _try_parse_simple_function_field(self, field: dict):
+		function_name = None
+		alias = None
+		function_args = None
+
+		for key, value in field.items():
+			if key.lower() == "as":
+				alias = value
+				continue
+			if function_name is not None:
+				return None
+			function_name = key
+			function_args = value
+
+		if function_name not in SIMPLE_SINGLE_ARG_FUNCTIONS:
+			return None
+
+		if alias:
+			self._validate_simple_alias(alias)
+
+		if isinstance(function_args, str):
+			arg = function_args.strip()
+			if not arg:
+				return None
+			if arg == "*":
+				if function_name not in STAR_ALLOWED_FUNCTIONS:
+					return None
+				parsed_arg = Star()
+			elif arg.isdigit():
+				parsed_arg = int(arg)
+			elif SIMPLE_FIELD_PATTERN.match(arg):
+				if self.apply_permissions:
+					self.check_select_field_permission(self.doctype, arg)
+				parsed_arg = self.table[arg]
+			else:
+				return None
+		elif isinstance(function_args, int | float):
+			parsed_arg = function_args
+		else:
+			return None
+
+		function_call = FUNCTION_MAPPING[function_name](parsed_arg)
+		if alias:
+			self.function_aliases.add(alias)
+			return function_call.as_(alias)
+
+		return function_call
+
+	def _validate_simple_alias(self, alias: str) -> None:
+		if not isinstance(alias, str):
+			frappe.throw(_("Alias must be a string"), frappe.ValidationError)
+
+		alias = alias.strip()
+		if not alias:
+			frappe.throw(_("Empty alias is not allowed"), frappe.ValidationError)
+
+		if not SIMPLE_FIELD_PATTERN.match(alias):
+			frappe.throw(
+				_("Invalid alias format: {0}. Alias must be a simple identifier.").format(alias),
+				frappe.ValidationError,
+			)
+
+	def _try_parse_simple_field_list(self, fields: list | tuple) -> list[Field] | None:
+		parsed_fields = []
+		for field in fields:
+			if not isinstance(field, str) or field.isdigit() or not SIMPLE_FIELD_PATTERN.match(field):
+				return None
+			parsed_fields.append(self.table[field])
+
+		return parsed_fields
+
 	def _parse_single_field_item(
 		self, field: str | Criterion | dict | Field | Term
 	) -> "list | Criterion | Field | DynamicTableField | ChildQuery | None":
@@ -1232,6 +1950,9 @@ class Engine:
 			# Accept any pypika Term (Field, Criterion, ArithmeticExpression, AggregateFunction, etc.)
 			return field
 		elif isinstance(field, dict):
+			if parsed := self._try_parse_simple_function_field(field):
+				return parsed
+
 			# Check if it's a SQL function or operator dictionary
 			function_parser = SQLFunctionParser(engine=self)
 			if function_parser.is_function_dict(field):
@@ -1437,6 +2158,9 @@ class Engine:
 					frappe.ValidationError,
 				)
 
+			if not self.apply_permissions and field_name in DEFAULT_FIELDS:
+				return self.table[field_name]
+
 			# Check permissions for simple field
 			self.check_filter_field_permission(self.doctype, field_name)
 
@@ -1447,6 +2171,9 @@ class Engine:
 		"""Validate the group_by string argument, apply joins for dynamic fields, and return parsed Field objects."""
 		if not isinstance(group_by, str):
 			frappe.throw(_("Group By must be a string"), TypeError)
+
+		if parsed_fields := self._try_validate_simple_group_by(group_by):
+			return parsed_fields
 
 		parsed_fields = []
 		for part in group_by.split(","):
@@ -1463,6 +2190,9 @@ class Engine:
 		"""Validate the order_by string argument, apply joins for dynamic fields, and return parsed Field objects with directions."""
 		if not isinstance(order_by, str):
 			frappe.throw(_("Order By must be a string"), TypeError)
+
+		if parsed_order_fields := self._try_validate_simple_order_by(order_by):
+			return parsed_order_fields
 
 		valid_directions = {"asc", "desc"}
 		parsed_order_fields = []
@@ -1495,6 +2225,59 @@ class Engine:
 						_("Invalid direction in Order By: {0}. Must be 'ASC' or 'DESC'.").format(direction),
 						ValueError,
 					)
+
+		return parsed_order_fields
+
+	def _try_validate_simple_group_by(self, group_by: str) -> list[Field] | None:
+		if self.apply_permissions or "`" in group_by or "." in group_by:
+			return None
+
+		parsed_fields = []
+		for declaration in group_by.split(","):
+			field_name = declaration.strip()
+			if not field_name:
+				continue
+			if field_name.isdigit() or not SIMPLE_FIELD_PATTERN.match(field_name):
+				return None
+			if field_name in self.function_aliases or field_name in self.field_aliases:
+				parsed_fields.append(Field(field_name))
+			else:
+				parsed_fields.append(self.table[field_name])
+		return parsed_fields
+
+	def _try_validate_simple_order_by(self, order_by: str) -> list[tuple[Field | str, Order]] | None:
+		if self.apply_permissions or "`" in order_by or "." in order_by:
+			return None
+
+		valid_directions = {"asc", "desc"}
+		parsed_order_fields = []
+		for declaration in order_by.split(","):
+			if not (_order_by := declaration.strip()):
+				continue
+
+			parts = _order_by.split()
+			if len(parts) > 2:
+				return None
+
+			field_name = parts[0]
+			direction = parts[1].lower() if len(parts) == 2 else None
+			if (
+				field_name.isdigit()
+				or not SIMPLE_FIELD_PATTERN.match(field_name)
+				or (direction is not None and direction not in valid_directions)
+			):
+				return None
+
+			if self.db_query_compat:
+				order_direction = Order.desc if direction == "desc" else Order.asc
+			else:
+				order_direction = Order.asc if direction == "asc" else Order.desc
+
+			if field_name in self.function_aliases or field_name in self.field_aliases:
+				parsed_field = Field(field_name)
+			else:
+				parsed_field = self.table[field_name]
+			parsed_order_fields.append((parsed_field, order_direction))
 
 		return parsed_order_fields
 
@@ -1752,11 +2535,9 @@ class Engine:
 
 		doctype = doctype or self.permission_doctype
 		conditions = []
-		hooks = frappe.get_hooks("permission_query_conditions", {})
-		condition_methods = hooks.get(doctype, []) + hooks.get("*", [])
 
-		for method in condition_methods:
-			if c := frappe.call(frappe.get_attr(method), self.user, doctype=doctype):
+		for method in _get_permission_query_condition_methods(doctype):
+			if c := frappe.call(method, self.user, doctype=doctype):
 				# Hooks may return a raw SQL string or a pypika term. A term already
 				# participates in `Criterion.all`/`get_sql`, so only strings need wrapping.
 				conditions.append(RawCriterion(f"({c})") if isinstance(c, str) else c)
@@ -1794,9 +2575,11 @@ class Engine:
 		if parent_doctype:
 			return self.get_permission_type(parent_doctype)
 
-		if frappe.only_has_select_perm(doctype, user=self.user):
-			return "select"
-		return "read"
+		if doctype not in self.permission_type_cache:
+			self.permission_type_cache[doctype] = (
+				"select" if frappe.only_has_select_perm(doctype, user=self.user) else "read"
+			)
+		return self.permission_type_cache[doctype]
 
 	def requires_owner_constraint(self, role_permissions):
 		"""Return True if "select" or "read" isn't available without being creator."""
@@ -2345,8 +3128,16 @@ class SQLFunctionParser:
 
 	def is_function_dict(self, field_dict: dict) -> bool:
 		"""Check if a dictionary represents a SQL function definition."""
-		function_keys = [k for k in field_dict.keys() if k.lower() != "as"]
-		return len(function_keys) == 1 and function_keys[0] in FUNCTION_MAPPING
+		function_key = None
+
+		for key in field_dict:
+			if key.lower() == "as":
+				continue
+			if function_key is not None:
+				return False
+			function_key = key
+
+		return function_key in FUNCTION_MAPPING
 
 	def is_operator_dict(self, field_dict: dict) -> bool:
 		"""Check if a dictionary represents an arithmetic operator expression.
@@ -2382,6 +3173,9 @@ class SQLFunctionParser:
 
 	def parse_function(self, function_dict: dict) -> Field:
 		"""Parse a SQL function dictionary into a pypika function call."""
+		if (function_call := self._try_parse_simple_single_arg_function(function_dict)) is not None:
+			return function_call
+
 		function_name, alias, function_args = self._extract_dict_components(
 			function_dict, FUNCTION_MAPPING, "function or invalid field name"
 		)
@@ -2420,6 +3214,53 @@ class SQLFunctionParser:
 			return function_call.as_(alias)
 		else:
 			return function_call
+
+	def _try_parse_simple_single_arg_function(self, function_dict: dict):
+		function_name = None
+		alias = None
+		function_args = None
+
+		for key, value in function_dict.items():
+			if key.lower() == "as":
+				alias = value
+				continue
+			if function_name is not None:
+				return None
+			function_name = key
+			function_args = value
+
+		if function_name not in SIMPLE_SINGLE_ARG_FUNCTIONS:
+			return None
+
+		if alias:
+			self._validate_alias(alias)
+
+		if isinstance(function_args, str):
+			arg = function_args.strip()
+			if not arg:
+				return None
+			if arg == "*":
+				if function_name not in STAR_ALLOWED_FUNCTIONS:
+					return None
+				parsed_arg = Star()
+			elif arg.isdigit():
+				parsed_arg = int(arg)
+			elif self._is_valid_field_name(arg):
+				self._check_function_field_permission(arg)
+				parsed_arg = self.engine.table[arg]
+			else:
+				return None
+		elif isinstance(function_args, (int | float)):
+			parsed_arg = function_args
+		else:
+			return None
+
+		function_call = FUNCTION_MAPPING[function_name](parsed_arg)
+		if alias:
+			self.engine.function_aliases.add(alias)
+			return function_call.as_(alias)
+
+		return function_call
 
 	def parse_operator(self, operator_dict: dict) -> ArithmeticExpression:
 		"""Parse an arithmetic operator dictionary into a pypika ArithmeticExpression.
@@ -2555,20 +3396,7 @@ class SQLFunctionParser:
 
 	def _validate_alias(self, alias: str):
 		"""Validate alias name for SQL injection."""
-		if not isinstance(alias, str):
-			frappe.throw(_("Alias must be a string"), frappe.ValidationError)
-
-		alias = alias.strip()
-		if not alias:
-			frappe.throw(_("Empty alias is not allowed"), frappe.ValidationError)
-
-		# Alias should be a simple identifier
-		# Note: pypika wraps aliases in backticks, so anything without backticks is safe
-		if not SIMPLE_FIELD_PATTERN.match(alias):
-			frappe.throw(
-				_("Invalid alias format: {0}. Alias must be a simple identifier.").format(alias),
-				frappe.ValidationError,
-			)
+		self.engine._validate_simple_alias(alias)
 
 	def _check_function_field_permission(self, field_name: str):
 		if self.engine.apply_permissions and self.engine.doctype:
