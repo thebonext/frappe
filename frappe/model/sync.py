@@ -169,6 +169,20 @@ def get_doc_files(files, start_path):
 	return files
 
 
+def schema_file_exists(doctype: str) -> bool:
+	# Return False only when the schema file is confirmed missing; on any uncertainty
+	# assume it exists so a valid doctype is never deleted on a failed lookup.
+	module = frappe.db.get_value("DocType", doctype, "module")
+	if not module:
+		return True
+	scrubbed = frappe.scrub(doctype)
+	try:
+		json_path = frappe.get_module_path(module, "doctype", scrubbed, f"{scrubbed}.json")
+	except Exception:
+		return True
+	return os.path.exists(json_path)
+
+
 def remove_orphan_doctypes():
 	"""Find and remove any orphaned doctypes.
 
@@ -191,7 +205,10 @@ def remove_orphan_doctypes():
 		try:
 			get_controller(doctype=doctype)
 		except (ImportError, frappe.DoesNotExistError):
-			orphan_doctypes.append(doctype)
+			# An import failure alone is not proof of deletion; confirm the schema file
+			# is actually gone before treating the doctype as orphaned.
+			if not schema_file_exists(doctype):
+				orphan_doctypes.append(doctype)
 		except Exception:
 			continue
 
