@@ -37,25 +37,35 @@ def get_attached_images(doctype: str, names: list[str] | str) -> frappe._dict:
 
 @frappe.whitelist()
 def get_files_in_folder(folder: str, start: int = 0, page_length: int = 20) -> dict:
-	attachment_folder = frappe.db.get_value(
-		"File",
-		"Home/Attachments",
-		["name", "file_name", "file_url", "is_folder", "modified"],
-		as_dict=1,
-	)
+	fields = ["name", "file_name", "file_url", "is_folder", "modified"]
 
 	files = frappe.get_list(
 		"File",
 		{"folder": folder},
-		["name", "file_name", "file_url", "is_folder", "modified"],
-		start=start,
-		page_length=page_length + 1,
+		fields,
+		offset=start,
+		limit=page_length + 1,
 	)
 
-	if folder == "Home" and attachment_folder not in files:
-		files.insert(0, attachment_folder)
+	seen_files = set()
+	deduped = []
+	for file in files:
+		file_tuple = (file.file_url, file.file_name)
+		if file_tuple not in seen_files and file.name != "Home/Attachments":
+			seen_files.add(file_tuple)
+			deduped.append(file)
 
-	return {"files": files[:page_length], "has_more": len(files) > page_length}
+	if folder == "Home" and start == 0:
+		attachment_folder = frappe.db.get_value(
+			"File",
+			"Home/Attachments",
+			fields,
+			as_dict=1,
+		)
+		if attachment_folder:
+			deduped.insert(0, attachment_folder)
+
+	return {"files": deduped[:page_length], "has_more": len(files) > page_length}
 
 
 @frappe.whitelist()
@@ -64,7 +74,7 @@ def get_files_by_search_text(text: str) -> list[dict]:
 		return []
 
 	text = "%" + cstr(text).lower() + "%"
-	return frappe.get_list(
+	files = frappe.get_list(
 		"File",
 		fields=["name", "file_name", "file_url", "is_folder", "modified"],
 		filters={"is_folder": False},
@@ -76,6 +86,16 @@ def get_files_by_search_text(text: str) -> list[dict]:
 		order_by="creation desc",
 		limit=20,
 	)
+
+	seen_files = set()
+	deduped = []
+	for file in files:
+		file_tuple = (file.file_url, file.file_name)
+		if file_tuple not in seen_files:
+			seen_files.add(file_tuple)
+			deduped.append(file)
+
+	return deduped
 
 
 @frappe.whitelist(allow_guest=True)
