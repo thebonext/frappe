@@ -149,8 +149,9 @@ frappe.request.call = function (opts) {
 			opts.success_callback && opts.success_callback(data, xhr.responseText);
 		},
 		401: function (xhr) {
+			// session expired: only the dialog should show, so skip the caller's error
+			// callback to avoid flickering error state on the page behind it before redirect
 			frappe.app.handle_session_expired();
-			opts.error_callback && opts.error_callback();
 		},
 		404: function (xhr) {
 			frappe.msgprint({
@@ -166,8 +167,9 @@ frappe.request.call = function (opts) {
 				frappe.app.session_expired_dialog ||
 				frappe.request.is_session_expired(xhr.responseJSON)
 			) {
+				// session expired: only the dialog should show, so skip the caller's error
+				// callback to avoid flickering error state on the page behind it before redirect
 				frappe.app.handle_session_expired();
-				opts.error_callback && opts.error_callback();
 				return;
 			}
 			if (xhr.responseJSON && xhr.responseJSON._error_message) {
