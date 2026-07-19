@@ -70,10 +70,12 @@ class DesktopPage {
 		$(document).trigger("desktop_screen", { desktop: this });
 		this.setup_avatar();
 		this.setup_notifications();
+		this.setup_cloud_settings();
 		this.setup_navbar();
 		this.setup_awesomebar();
 		this.handle_route_change();
 	}
+
 	setup_notifications() {
 		this.notifications = new frappe.ui.Notifications({
 			wrapper: $(".desktop-notifications"),
@@ -128,6 +130,22 @@ class DesktopPage {
 			open_on_left: !frappe.utils.is_rtl(),
 		});
 	}
+
+	setup_cloud_settings() {
+		const $button = $(".desktop-cloud-settings");
+		if (!frappe.boot.cloud_settings?.enabled) {
+			$button.addClass("hidden");
+			return;
+		}
+
+		$button.removeClass("hidden");
+		$button.off("click.cloud-settings").on("click.cloud-settings", () => {
+			frappe.require(["cloud_settings.bundle.css", "cloud_settings.bundle.js"], () => {
+				frappe.ui.CloudSettings.show();
+			});
+		});
+	}
+
 	add_menu_item(item) {
 		if (this.desktop_menu_items && this.desktop_menu_items.find((i) => i.label === item.label))
 			return;
