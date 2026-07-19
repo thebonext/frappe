@@ -10,7 +10,7 @@ frappe.doctype_settings.register("global-search", function (panel, doctype) {
 
 function load(panel, doctype) {
 	panel.body.empty();
-	$(`<div class="text-muted small">${__("Loading")}</div>`).appendTo(panel.body);
+	frappe.doctype_settings.render_loading(panel.body);
 
 	frappe.db
 		.get_doc(SETTINGS)
@@ -30,7 +30,9 @@ function load(panel, doctype) {
 					render(panel, doctype, true, r.message || []);
 				});
 		})
-		.catch(() => frappe.doctype_settings.render_error(panel, () => load(panel, doctype)));
+		.catch((err) =>
+			frappe.doctype_settings.render_error(panel, () => load(panel, doctype), err)
+		);
 }
 
 function render(panel, doctype, included, options) {
